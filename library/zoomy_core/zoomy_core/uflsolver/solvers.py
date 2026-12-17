@@ -1,4 +1,4 @@
-"""The UFL solver of hyperbolic systems.
+"""The UFL solvers.
 
 `HyperbolicUFLSolver` is the first-order finite-volume method of lines of
 `zoomy_core.symsolver.discretization.residual` on DG0 fields: per face the Riemann kernel
@@ -8,12 +8,19 @@ at the cell value.  The face terms are one UFL form:
 
     R(v) = int_dS ( W_-(Q+, Q-) . v+  +  W_+(Q+, Q-) . v- )  +  sum_tags int_ds W_-(Q, Q_bc) . v
     dQ/dt = -R / |K| + S(Q)
+
+`ChorinUFLSolver` is `ChorinTemplate` on that predictor: per SSP-RK stage the aux, an Euler
+predictor step, the pressure solve of the `press` system (matrix-free BiCGStab on the affine
+residual `R(P) - R(0)`, global inner products) and the correction of the `corr` system.  Each stage is a hook
+(`predictor`, `pressure`, `correct`) a child class may override.
 """
 import numpy as np
 import ufl
 
+from zoomy_core.solver.constants import elliptic_constants
 from zoomy_core.symsolver.discretization.time import LANDING_TOL, SSP_RK
 from zoomy_core.uflsolver.host import global_extreme, owned
+from zoomy_core.uflsolver.krylov import bicgstab
 from zoomy_core.uflsolver.system import UFLSystem
 
 _FACET = {"quadrature_degree": 1}     # facet midpoint; the integrands are facet-constant
@@ -196,3 +203,117 @@ class HyperbolicUFLSolver:
                 callback(self)
         self.n_steps = n
         return np.array(self.host.array(self.pred.Q), copy=True)
+
+
+class ChorinUFLSolver(HyperbolicUFLSolver):
+    """The projection solver of a pressure split `pred` / `press` / `corr` (`ChorinTemplate`,
+    standard projection, Lie-explicit predictor sources): per SSP-RK stage the full aux, an
+    Euler predictor, the pressure solve and the correction.
+
+    Args:
+        pred: the predictor NSM on the full state (`chorin.predictor_nsm`).
+        press, corr: the pressure and corrector NSMs.
+        pressure_tol: relative residual of the pressure BiCGStab (`None`: `ELLIPTIC_RTOL`).
+        pressure_maxit: BiCGStab iterations.
+    The solve is accepted up to `max(1e-6, 10 tol)`, as in the numpy backend.
+    """
+
+    def __init__(self, host, pred, press, corr, *, cfl=0.9, pressure_tol=None,
+                 pressure_maxit=5000, **kw):
+        order = int(getattr(getattr(pred, "reconstruction", None), "order", 1))
+        super().__init__(host, pred, cfl=cfl / (2 * order - 1), **kw)
+        self.press = self.system(press, "press")
+        self.corr = self.system(corr, "corr")
+        for s in (self.press, self.corr):
+            if s.state_names != self.pred.state_names:
+                raise ValueError(f"{s.name} state {s.state_names} != predictor state "
+                                 f"{self.pred.state_names}")
+        self.p_rows = tuple(int(i) for i in press.equation_to_state_index)
+        self.c_rows = tuple(int(i) for i in corr.equation_to_state_index)
+        ell = elliptic_constants(n_unknowns=len(self.p_rows) * host.n_owned,
+                                 tol=pressure_tol).values
+        self.pressure_tol = float(ell["c_elliptic_tol"])
+        self.pressure_maxit = int(pressure_maxit)
+        self.pressure_accept = max(1e-6, 10.0 * self.pressure_tol)
+        self.pressure_iterations = []
+
+    def systems(self):
+        return [self.pred, self.press, self.corr]
+
+    def step(self, dt):
+        """The outer SSP-RK over projection stages (`ChorinTemplate.step`)."""
+        s, t = self.pred, self.time
+        self.set_dt(dt)
+        Q0 = np.array(self.host.array(s.Q), copy=True)
+        for i, (a, c) in enumerate(SSP_RK[self.time_order]):
+            self.set_time(t + float(c) * dt if i else t)
+            Q_stage = self.stage(dt)
+            s.set(Q=float(a) * Q0 + (1 - float(a)) * Q_stage)
+        self.advance(dt)
+
+    def stage(self, dt):
+        """Full aux, predictor, pressure, correction; returns the stage state."""
+        self.pred.full_aux()
+        Q = self.predictor(dt)
+        Q = self.pressure(Q)
+        return self.correct(Q)
+
+    def predictor(self, dt):
+        """Euler step of the face terms and the explicit source, then the implicit-slot
+        source as an explicit Euler sub-step (`ChorinTemplate.predictor` without `imex`)."""
+        s = self.pred
+        Q = np.array(self.host.array(s.Q), copy=True)
+        Q = self.clean_round_off(Q + dt * self.residual(s, implicit_terms=False), s)
+        s.set(Q=Q)
+        if s.has("source"):
+            Q = Q + dt * s.cells("source")
+            s.set(Q=Q)
+        return Q
+
+    def pressure(self, Q):
+        """Solve `press` for its rows with the rest of `Q` frozen: BiCGStab on the affine
+        residual `A(P) = R(P) - R(0)` (symsolver `pressure`), over the owned unknowns with global
+        inner products (`UFLHost.dot`), so the solve is the same on one rank and on many."""
+        p, rows, host = self.press, self.p_rows, self.host
+        p.set(Q=Q, Qaux=np.zeros_like(host.array(p.Qaux)))
+        p.full_aux()
+        aux0 = np.array(host.array(p.Qaux), copy=True)
+        own, n_p = host.owned_cells, len(rows)
+        nc = len(own)
+        at = np.ix_(own, rows)
+
+        def R(P):
+            Y = np.array(Q, copy=True)
+            Y[at] = P.reshape(nc, n_p)
+            p.set(Q=Y, Qaux=aux0)
+            p.derivatives.fill()
+            return p.cells("source")[own].reshape(-1)
+
+        b = R(np.zeros(nc * n_p))
+
+        def linear(P):
+            # the linear part at P / max|P|, scaled back: a tiny iterate added to the O(1)
+            # state would lose its digits in R(P) - R(0) (the numpy backend's `linsolve`)
+            s = host.reduce(float(np.abs(P).max(initial=0.0)), "max")
+            return np.zeros_like(P) if s == 0.0 else s * (R(P / s) - b)
+        P, its, _ = bicgstab(linear, -b, host.dot, self.pressure_tol, self.pressure_maxit)
+        r = linear(P) + b
+        res = float(np.sqrt(host.dot(r, r) / max(host.dot(b, b), 1e-300)))
+        self.pressure_iterations.append(its)
+        if not np.isfinite(res) or res > self.pressure_accept:
+            raise FloatingPointError(f"t = {self.time:.6g}: pressure BiCGStab after {its} "
+                                     f"iterations, relative residual {res:.3e} > accept "
+                                     f"{self.pressure_accept:.1e}")
+        Q = np.array(Q, copy=True)
+        Q[at] = P.reshape(nc, n_p)
+        return Q
+
+    def correct(self, Q):
+        """Overwrite the rows of `corr` by its update formula at the solved pressure."""
+        c = self.corr
+        c.set(Q=Q, Qaux=np.zeros_like(self.host.array(c.Qaux)))
+        c.full_aux()
+        Q = np.array(Q, copy=True)
+        Q[:, self.c_rows] = c.cells("update_variables")
+        self.pred.set(Q=Q)
+        return Q
