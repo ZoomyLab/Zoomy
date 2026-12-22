@@ -14,6 +14,9 @@ for every level), scratch.
     dry_long   the same at base 64 x 64 to t 0.1 (the front reaches the walls):
                mass, min h, steps / the fine single level's steps (a refluxed thin
                cell's velocity bounds the step: ANALYSIS 55)
+    cover_mal  MalpassetSWE (4 states, 1 aux, explicit eddy viscosity, front detector),
+               dam break on a dry slope, O2 + MOOD, covering == fine single level
+    mal        the same, regrid every 2 steps on the h difference: mass, min h
 
     python gate37_amrex_amr.py ref   OUT CASE        # single-level fine (AMReX + NumPy)
     python gate37_amrex_amr.py run   OUT CASE CONFIG # CONFIG: cpu1, cpu2, gpu1
@@ -52,6 +55,20 @@ def system(case, n):
                dict(max_level=1, tag=("h", "gradient", 0.05), regrid_int=2))
         t_end = {"cover_dry": 0.02, "dry": 0.05, "dry_long": 0.1}[case]
         return mesh, nsm, t_end, 0.45, amr
+    if case in ("cover_mal", "mal"):
+        from zoomy_core.model.models.malpasset import MalpassetSWE
+        sm = SystemModel.from_model(MalpassetSWE(boundary_conditions=BC.BoundaryConditions(
+            [BC.Extrapolation(tag=t) for t in ("left", "right", "bottom", "top")])))
+
+        def ic(x):
+            b = 0.05 * x[0] + 0.5 * np.sin(x[1] / 10)
+            return np.array([b, 10.0 - b if x[0] < 40 else 0.0, 0.0, 0.0])
+        sm.initial_conditions = IC.UserFunction(function=ic)
+        nsm = NumericalSystemModel.from_system_model(
+            sm, reconstruction=ReconstructionSpec(order=2, limiter=Limiter.minmod))
+        return (LSQMesh.create_2d(domain=(0, 100, 0, 100), nx=n, ny=n), nsm, 1.0, 0.4,
+                dict(max_level=1, region=((0, 0), (100, 100))) if case == "cover_mal" else
+                dict(max_level=1, tag=("h", "gradient", 0.3), regrid_int=2))
     if case.startswith("wave"):
         return (LSQMesh.create_2d(domain=(0, 1, 0, 1), nx=n, ny=n),
                 nsm_of(wave_system(2, VEL), 2, limiter=Limiter.none), 0.2, 0.45,
@@ -84,7 +101,7 @@ def system(case, n):
 
 def base_n(case):
     return {"cover_o2": 16, "cover_dry": 24, "box": 24, "boxnr": 24, "lake": 24,
-            "dry": 32, "dry_long": 64}.get(case) or int(case[4:])
+            "dry": 32, "dry_long": 64, "cover_mal": 24, "mal": 32}.get(case) or int(case[4:])
 
 
 def initial(mesh, nsm):
@@ -169,7 +186,7 @@ def table(out):
     print("| case | measure (CPU 1) | MPI 2 vs CPU 1 | GPU 1 vs CPU 1 |")
     print("|---|---|---|---|")
     for case in ("cover_o2", "cover_dry", "wave16", "wave32", "wave64", "box", "boxnr",
-                 "lake", "dry", "dry_long"):
+                 "lake", "dry", "dry_long", "cover_mal", "mal"):
         r = {c: g(out / f"{case}_{c}.npz") for c in CONFIGS}
         if r["cpu1"] is None:
             continue
