@@ -78,16 +78,17 @@ def cell_face_tags(mesh):
     return tags
 
 
-def partitioned(mesh):
-    """Arrays of `mesh` in the global numbering (cells along the curve, vertices by first
-    appearance), built from the cells' own faces so a periodic remap of `boundary_face_cells`
+def partitioned(mesh, order=None):
+    """Arrays of `mesh` in the global numbering (cells along the curve or in `order`, vertices by
+    first appearance), built from the cells' own faces so a periodic remap of `boundary_face_cells`
     does not enter.
     """
     nc = int(mesh.n_inner_cells)
     dim = int(mesh.dimension)
     X = np.asarray(mesh.vertex_coordinates, dtype=float)[:dim]
     cv = np.asarray(mesh.cell_vertices)[:, :nc]
-    order = curve_order(X[:, cv].mean(axis=1))
+    if order is None:
+        order = curve_order(X[:, cv].mean(axis=1))
     cv = cv[:, order]
     used, first = np.unique(cv.T.reshape(-1), return_index=True)
     vorder = used[np.argsort(first, kind="stable")]     # new -> old vertex
@@ -162,9 +163,9 @@ class ArraySource:
     """
     is_file = False
 
-    def __init__(self, mesh):
-        """Renumber `mesh` into the global numbering."""
-        p = partitioned(mesh)
+    def __init__(self, mesh, order=None):
+        """Renumber `mesh` into the global numbering (`order`: its cells, default the curve)."""
+        p = partitioned(mesh, order)
         self.type, self.dim, self.names = p["type"], p["dim"], p["names"]
         self._X, self._cv, self._tags = p["X"], p["cv"], p["tags"]
         self.cell_ids, self.vertex_ids = p["order"], p["vorder"]
@@ -670,7 +671,7 @@ class Partition:
                 d[:, a:b] = X[:, :self.n_own]
 
 
-def distribute(src, comm, bcs=None):
+def distribute(src, comm, bcs=None, offsets=None):
     """Build this rank's local BaseMesh (owned cells, two halo layers, cut faces tagged `halo`)
     and its `Partition`.  Periodic partners of owned cells join layer 1 and those of layer 1
     join layer 2.
@@ -678,6 +679,7 @@ def distribute(src, comm, bcs=None):
     Args:
         src: ArraySource, FileSource, mesh or path.
         bcs: boundary conditions; their `Periodic` entries are paired across ranks.
+        offsets: the ranks' first cells and the cell count, default equal shares.
     Returns:
         `(local_mesh, partition)`.
     """
@@ -687,7 +689,8 @@ def distribute(src, comm, bcs=None):
     pairs = (src.periodic_partners(bcs) if bcs is not None and any(
         type(b) is Periodic for b in bcs.boundary_conditions_list) else None)
     rank, P, N = comm.Get_rank(), comm.Get_size(), src.n_cells
-    offsets = np.arange(P + 1, dtype=np.int64) * N // P
+    if offsets is None:
+        offsets = np.arange(P + 1, dtype=np.int64) * N // P
     own = np.arange(offsets[rank], offsets[rank + 1])
     cv_own = src.cells(own)
     # vertex rings across periodic seams: the seams' vertices identified

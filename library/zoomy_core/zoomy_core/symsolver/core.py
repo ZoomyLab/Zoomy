@@ -170,9 +170,10 @@ def Root(residual, x0):
     return root(_pure(residual), x0)
 
 
-def LinSolve(matvec, b):
-    """Solve `matvec(x) = b` at run time (see `linsolve`)."""
-    return linsolve(_pure(matvec), b)
+def LinSolve(matvec, b, *hint):
+    """Solve `matvec(x) = b` at run time (see `linsolve`); `hint`: fields for the backend's
+    preconditioner."""
+    return linsolve(_pure(matvec), b, *hint)
 
 
 def ImplicitSolve(residual, x0):

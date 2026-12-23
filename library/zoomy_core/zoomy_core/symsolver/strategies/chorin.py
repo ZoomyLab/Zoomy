@@ -40,7 +40,8 @@ class ChorinTemplate(HyperbolicTemplate):
     """
 
     def __init__(self, pred, press, corr, *, cfl, time_order=1,
-                 pressure_newton=None, projection=Projection.standard, **config):
+                 pressure_newton=None, projection=Projection.standard, precond_row=None,
+                 **config):
         """Set the split and the configuration of `HyperbolicTemplate`; `cfl`
         is divided by `2 order - 1`.
 
@@ -48,12 +49,15 @@ class ChorinTemplate(HyperbolicTemplate):
             pressure_newton: `(tol, maxit)` for a nonlinear pressure constraint solved
                 by Newton, else `None`.
             projection: a `Projection`.
+            precond_row: the state row handed to the pressure solve's preconditioner
+                (`LinearSolver.screened`: the depth), else `None`.
         """
         super().__init__(pred, cfl=cfl / (2 * pred.reconstruction.order - 1),
                          time_order=time_order, **config)
         self.press = press
         self.corr = corr
         self.pressure_newton = pressure_newton
+        self.precond_row = precond_row
         self.projection = typed(Projection, projection, "projection")
 
     def step(self, Q, Qaux, p, time, dt, mesh, *, dt_rule=None, dirichlet=None,
@@ -264,7 +268,8 @@ class ChorinTemplate(HyperbolicTemplate):
                 increment there is `P - P^n`).
         """
         if lag is None:
-            Q = pressure(self.press, Q, p, time, dt, mesh, self.pressure_newton, dirichlet)
+            Q = pressure(self.press, Q, p, time, dt, mesh, self.pressure_newton, dirichlet,
+                         self.precond_row)
             return correct(self.corr, Q, p, time, dt, mesh)
         rows = tuple(self.press.equation_to_state_index)
         Q1 = put(correct(self.corr, put(Q, rows, lag), p, time, dt, mesh), rows,
@@ -272,7 +277,7 @@ class ChorinTemplate(HyperbolicTemplate):
         if dirichlet is not None:
             dirichlet = (dirichlet[0], dirichlet[1] - lag)
         dP = take(pressure(self.press, Q1, p, time, dt, mesh, self.pressure_newton,
-                           dirichlet), rows)
+                           dirichlet, self.precond_row), rows)
         return correct(self.corr, put(Q, rows, halo(lag + dP, mesh)), p, time, dt,
                        mesh)
 
@@ -306,7 +311,7 @@ def check_overlap(template, layers):
                          "(`ChorinTemplate.overlap_rings`)")
 
 
-def pressure(press, Q, p, time, dt, mesh, newton=None, dirichlet=None):
+def pressure(press, Q, p, time, dt, mesh, newton=None, dirichlet=None, precond_row=None):
     """Solve `press` for its own rows with the rest of `Q` frozen: one linear solve
     (GMRES) of the affine residual `A(P) = R(P) - R(0)`, or Newton from the current
     pressure with `newton=(tol, maxit)`.  `dirichlet=(mask, G)`: the cells `mask` keep the
@@ -320,6 +325,8 @@ def pressure(press, Q, p, time, dt, mesh, newton=None, dirichlet=None):
     rows = tuple(press.equation_to_state_index)
     Qaux = full_aux(press, Q, zeros(len(press.aux_state), mesh), p, time, dt,
                     mesh)
+
+    hint = () if precond_row is None else (take(Q, (precond_row,)),)
 
     def R(P):
         """Pressure residual of the constraint at pressure `P`."""
@@ -341,14 +348,14 @@ def pressure(press, Q, p, time, dt, mesh, newton=None, dirichlet=None):
     if newton is None:
         b = R(sp.S.Zero)
         rhs = -b if dirichlet is None else fixed(G, -b)
-        P = LinSolve(lambda P: fixed(P, R(P) - b), rhs)
+        P = LinSolve(lambda P: fixed(P, R(P) - b), rhs, *hint)
         return put(Q, rows, halo(held(P), mesh))
     tol, maxit = newton
 
     def newton_step(P, r, k):
         """One Newton update `P + d` with `d` from a linear solve at the iterate.
         """
-        P = P + LinSolve(lambda d: fixed(d, R(P + d) - r), -r)
+        P = P + LinSolve(lambda d: fixed(d, R(P + d) - r), -r, *hint)
         return P, free(R(P)), k + 1
 
     P0 = held(take(Q, rows))
