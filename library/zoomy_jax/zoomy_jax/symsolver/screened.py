@@ -7,7 +7,9 @@ GMRES of `LinearSolver.screened`:
 On a flat bed `B0 = diag(L) / h^2`, one screened Poisson problem per mode; the slope terms couple
 the modes cell by cell.  `B` comes from the operator's action on constants and linear functions.
 
-`ScreenedMultigrid` is the whole method, on any mesh.
+`ScreenedMultigrid` is the whole method, on any mesh; `BoxMultigrid` overrides its grid-dependent
+steps (the levels, the derivatives, the transfers, the data layout) on uniform box grids, where
+array slices replace the index lists.
 
 References:
     Trottenberg, Oosterlee, Schueller 2001, Multigrid
@@ -17,7 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-OMEGA, SWEEPS, STOP_CELLS = 0.8, 2, 256
+OMEGA, SWEEPS, STOP_CELLS, GATHER_CELLS, PAD = 0.8, 2, 256, 70000, 8
 f32 = jnp.float32
 
 
@@ -223,7 +225,7 @@ class ScreenedMultigrid:
                     sign=np.concatenate([np.ones(nbr.shape), sign], axis=1),
                     inner=~on.any(axis=1) & (step <= 20.0 * np.median(step)))
 
-    # ── the grid-dependent steps ────────────────────────────────────────────
+    # ── the grid-dependent steps (BoxMultigrid overrides them) ──────────────
     def _build(self, mesh, whole, rows):
         """The levels, finest first: each a dict with `diag` (the diagonal of `-lap` per cell),
         `omega` (the damping) and what `_derivatives`, `_average` and `_interpolate` need."""
@@ -422,3 +424,221 @@ class ScreenedMultigrid:
             z = jnp.tensordot(T, self._give(cycle(self._take(r), 0)).astype(v.dtype), 1)
             return jnp.zeros((k, self.nc), v.dtype).at[:, :self.n_own].set(z).reshape(-1)
         return M
+
+
+# ── uniform box grids ───────────────────────────────────────────────────────
+def grid_of(mesh, scr):
+    """The uniform 2-D box grid of `mesh`: `(order, (ny, nx), (dy, dx), bc)`, `order` the cells
+    with x fastest, `bc[axis] = (lo, hi)` the ghost signs (+1 Neumann, -1 Dirichlet)."""
+    from zoomy_core.symsolver.screened import side_tags
+    if int(mesh.dimension) != 2:
+        raise NotImplementedError("LinearSolver.screened (JAX): 2-D box grids only")
+    nc = int(mesh.n_inner_cells)
+    cc = np.asarray(mesh.cell_centers)[:2, :nc]
+    ux, uy = (np.unique(np.round(c, 9)) for c in cc)
+    if len(ux) * len(uy) != nc or min(len(ux), len(uy)) < 2 or not all(
+            np.allclose(np.diff(u), u[1] - u[0], rtol=1e-5, atol=0) for u in (ux, uy)):
+        raise NotImplementedError("LinearSolver.screened (JAX): uniform box grids only")
+    tags = side_tags(mesh, 2)
+    if any(t & scr.periodic for t in tags):
+        raise NotImplementedError("LinearSolver.screened (JAX): periodic sides")
+    sign = [-1.0 if t & scr.dirichlet else 1.0 for t in tags]
+    key = lambda c, u: np.searchsorted(u, np.round(c, 9))          # noqa: E731
+    return (np.lexsort((key(cc[0], ux), key(cc[1], uy))), (len(uy), len(ux)),
+            (float(uy[1] - uy[0]), float(ux[1] - ux[0])),
+            ((sign[2], sign[3]), (sign[0], sign[1])))
+
+
+def slabs(mesh, scr, size):
+    """The cell order and the rank offsets `(order, offsets)` of a partition of `mesh` into `size`
+    slabs of whole grid columns, for `zoomy_core.mesh.distributed`."""
+    order, (ny, nx), _, _ = grid_of(mesh, scr)
+    unit = 4 if nx % 4 == 0 else 1
+    cols = np.rint(np.arange(size + 1) * (nx // unit) / size).astype(np.int64) * unit
+    if np.diff(cols).min() < PAD:
+        raise NotImplementedError(f"LinearSolver.screened (JAX): {size} ranks need at least "
+                                  f"{PAD} grid columns each, the mesh has {nx}")
+    return order.reshape(ny, nx).T.reshape(-1), cols * ny
+
+
+def _at(u, ax, s):
+    """The slice `s` of `u` along the grid axis `ax` (0: y, 1: x), the last two axes."""
+    return u[..., s, :] if ax == 0 else u[..., :, s]
+
+
+def _ghost(u, ax, bc):
+    """`u` with one ghost layer along `ax`."""
+    lo, hi = bc[ax]
+    return jnp.concatenate([lo * _at(u, ax, slice(0, 1)), u, hi * _at(u, ax, slice(-1, None))],
+                           axis=u.ndim - 2 + ax)
+
+
+def _d2(u, ax, bc):
+    """`-` the second difference of `u` along `ax`."""
+    g = _ghost(u, ax, bc)
+    return 2 * u - _at(g, ax, slice(0, -2)) - _at(g, ax, slice(2, None))
+
+
+def _d1(u, ax, bc):
+    """The central difference of `u` along `ax` (not divided by the spacing)."""
+    g = _ghost(u, ax, bc)
+    return _at(g, ax, slice(2, None)) - _at(g, ax, slice(0, -2))
+
+
+def _minus_lap(u, c, bc, g=0.0):
+    """`-lap u`, nine points: `c[ax] = 1 / spacing^2`, `g` the cross weight (`cross_weight`)."""
+    dy = _d2(u, 0, bc)
+    return c[0] * dy + c[1] * _d2(u, 1, bc) - g * _d2(dy, 1, bc)
+
+
+def _diags(shape, bc):
+    """The diagonals of the second differences along y and x, on the grid."""
+    d = [np.full(n, 2.0) for n in shape]
+    for v, (lo, hi) in zip(d, bc):
+        v[0] -= lo
+        v[-1] -= hi
+    return np.broadcast_to(d[0][:, None], shape), np.broadcast_to(d[1][None, :], shape)
+
+
+def _restrict(u, axes):
+    """Pair averages along `axes`."""
+    for ax in axes:
+        u = 0.5 * (_at(u, ax, slice(0, None, 2)) + _at(u, ax, slice(1, None, 2)))
+    return u
+
+
+def _prolong(u, axes, bc):
+    """Linear interpolation to the pairs along `axes`."""
+    for ax in axes:
+        g, k = _ghost(u, ax, bc), u.ndim - 2 + ax
+        a = 0.75 * u + 0.25 * _at(g, ax, slice(0, -2))
+        b = 0.75 * u + 0.25 * _at(g, ax, slice(2, None))
+        u = jnp.stack([a, b], axis=k + 1).reshape(
+            *u.shape[:k], 2 * u.shape[k], *u.shape[k + 1:])
+    return u
+
+
+class BoxMultigrid(ScreenedMultigrid):
+    """`ScreenedMultigrid` on a uniform 2-D box grid: grid arrays `(rows, ny, columns)`, the
+    nine-point stencil on every level, pairs merged along every even axis.  Distributed: every
+    rank owns whole grid columns (`slabs`); the fine levels exchange `PAD` columns once per
+    V-cycle, the coarse ones are solved on every rank."""
+
+    def _build(self, mesh, whole, rows):
+        order, (ny, nx), d, bc = grid_of(whole, self.scr)
+        part = self.part
+        if part is None:
+            self.order = None if np.array_equal(order, np.arange(self.nc)) else jnp.asarray(order)
+            self.inverse = jnp.asarray(np.argsort(order))
+            cols = [0, nx]
+        else:
+            want, offsets = slabs(whole, self.scr, part.size)
+            if not (np.array_equal(want, part.source.cell_ids)
+                    and np.array_equal(offsets, part.offsets)):
+                raise NotImplementedError("not partitioned by slabs")
+            cols = [int(o) // ny for o in part.offsets]
+        self.rank, self.size = (0, 1) if part is None else (part.rank, part.size)
+        self.ny, self.ncol = ny, cols[self.rank + 1] - cols[self.rank]
+        self.g = self._cross(rows, d)
+        levels, shape, dist = [], (ny, nx), part is not None
+        while True:
+            cells = shape[0] * shape[1]
+            axes = tuple(ax for ax in (0, 1) if shape[ax] % 2 == 0 and shape[ax] >= 4)
+            if cells <= STOP_CELLS:
+                axes = ()
+            dist = (dist and cells > GATHER_CELLS and bool(axes) and min(np.diff(cols)) >= PAD
+                    and (1 not in axes or all(c % 2 == 0 for c in cols)))
+            pl, pr = ((PAD if self.rank > 0 else 0, PAD if self.rank < self.size - 1 else 0)
+                      if dist else (0, 0))
+            b = (bc[0], (1.0 if pl else bc[1][0], 1.0 if pr else bc[1][1]))
+            lo, hi = cols[self.rank], cols[self.rank + 1]
+            c = tuple(1.0 / v ** 2 for v in d)
+            dy, dx = _diags((shape[0], hi - lo + pl + pr if dist else shape[1]), b)
+            g = self.g * 0.5 * (c[0] + c[1])
+            levels.append(dict(
+                diag=jnp.asarray(c[0] * dy + c[1] * dx - g * dy * dx), omega=OMEGA, c=c, d=d,
+                g=g, bc=b, axes=axes, dist=dist, own=(lo, hi), pad=(pl, pr), nx=shape[1],
+                first=lo - pl if dist else 0))
+            if not axes:
+                return levels
+            cols = [c_ // 2 for c_ in cols] if 1 in axes else cols
+            shape = tuple(n // 2 if ax in axes else n for ax, n in enumerate(shape))
+            d = tuple(2 * v if ax in axes else v for ax, v in enumerate(d))
+
+    def _cross(self, rows, d):
+        """The cross weight `g / c` of the mesh's nine-point `-lap`, from an inner cell's row."""
+        from zoomy_core.symsolver.screened import cross_weight
+        if not rows["inner"].any():
+            return 0.0
+        i = int(np.flatnonzero(rows["inner"])[rows["inner"].sum() // 2])
+        x = np.asarray(self.x)
+        off = np.rint(np.abs(x[:, rows["cols"][i]] - x[:, i, None])
+                      / np.array([d[1], d[0]])[:, None]).astype(int)
+        w = rows["lap"][i]
+        edge = w[off.sum(axis=0) == 1].sum()
+        return float(np.clip(cross_weight(w[(off == 1).all(axis=0)].sum(), edge), 0.0, 0.45)
+                     ) if edge != 0 else 0.0
+
+    def _take(self, u):
+        if self.part is None:
+            u = u if self.order is None else u[:, self.order]
+            return u.reshape(u.shape[0], self.ny, self.ncol)
+        return self._load(u.reshape(u.shape[0], self.ncol, self.ny).swapaxes(1, 2), 0)
+
+    def _give(self, u):
+        if self.part is None:
+            u = u.reshape(u.shape[0], -1)
+            return u if self.order is None else u[:, self.inverse]
+        return self._strip(u, 0).swapaxes(1, 2).reshape(u.shape[0], -1)
+
+    def _strip(self, u, i):
+        """The rank's own columns of level `i`'s `u`."""
+        lv = self.levels[i]
+        lo, hi = lv["own"] if self.part is not None and not lv["dist"] else (
+            lv["pad"][0], u.shape[-1] - lv["pad"][1])
+        return u[..., lo:hi]
+
+    def _load(self, u, i):
+        """Level `i`'s array from the rank's own columns `u`: with the neighbours' `PAD` columns
+        on a distributed level, else the whole grid."""
+        lv, r = self.levels[i], self.rank
+        if not lv["dist"]:
+            lo, hi = lv["own"]
+            full = jnp.zeros((*u.shape[:-1], lv["nx"]), u.dtype).at[..., lo:hi].set(u)
+            return self._mpi.allreduce(full, self._sum, comm=self._comm)
+        pl, pr = lv["pad"]
+        buf = jnp.zeros((self.size, *u.shape[:-1], PAD), u.dtype)
+        buf = buf.at[r - 1].set(u[..., :PAD]) if pl else buf
+        buf = buf.at[r + 1].set(u[..., -PAD:]) if pr else buf
+        got = self._mpi.alltoall(buf, comm=self._comm)
+        return jnp.concatenate(([got[r - 1]] if pl else []) + [u]
+                               + ([got[r + 1]] if pr else []), axis=-1)
+
+    def _derivatives(self, u, i):
+        lv = self.levels[i]
+        (dy, dx), bc = lv["d"], lv["bc"]
+        return (_minus_lap(u, lv["c"], bc, lv["g"]),
+                [(0.5 / dx) * _d1(u, 1, bc), (0.5 / dy) * _d1(u, 0, bc)])
+
+    def _average(self, u, i):
+        lv = self.levels[i]
+        if not lv["dist"]:
+            return _restrict(u, lv["axes"])
+        return self._load(_restrict(self._strip(u, i), lv["axes"]), i + 1)
+
+    def _interpolate(self, e, i):
+        lv, nxt = self.levels[i], self.levels[i + 1]
+        e = _prolong(e, lv["axes"], nxt["bc"])
+        start = lv["first"] - (2 if 1 in lv["axes"] else 1) * nxt["first"]
+        return e[..., start:start + lv["diag"].shape[-1]]
+
+
+def multigrid(mesh, scr, topo, lsq, partition=None, halo=None):
+    """The preconditioner for `mesh`: `BoxMultigrid` where it applies, else
+    `ScreenedMultigrid`."""
+    try:
+        if partition is not None and partition.source.is_file:
+            raise NotImplementedError("a mesh file")
+        return BoxMultigrid(mesh, scr, topo, lsq, partition, halo)
+    except NotImplementedError:
+        return ScreenedMultigrid(mesh, scr, topo, lsq, partition, halo)

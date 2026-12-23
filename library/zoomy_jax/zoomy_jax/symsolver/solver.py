@@ -123,7 +123,16 @@ class SymbolicHyperbolicSolverJax(HyperbolicSettings):
         self.mesh_file = mesh if isinstance(mesh, (str, os.PathLike)) else None
         partners = None
         if self.comm is not None and self.comm.Get_size() > 1:
-            local, self.partition = distributed.distribute(mesh, self.comm, bcs)
+            src, offsets = mesh, None
+            if linsolve and linsolve.get("screened") is not None:     # box grids: slabs of columns
+                from zoomy_jax.symsolver.screened import slabs
+                try:
+                    if self.mesh_file is None:
+                        order, offsets = slabs(mesh, linsolve["screened"], self.comm.Get_size())
+                        src = distributed.ArraySource(mesh, order)
+                except NotImplementedError:
+                    pass                          # another mesh: the default partition
+            local, self.partition = distributed.distribute(src, self.comm, bcs, offsets)
             mesh = ensure_lsq_mesh(local, nsm)
             self.partition.resolve_periodic(mesh)
             partners = np.asarray(mesh.boundary_face_cells)

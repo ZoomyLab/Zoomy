@@ -611,10 +611,10 @@ def runtime(nsm, rt, mesh_np, mesh_j, topo, *, ad_mode=AdMode.forward, checkpoin
         par = blocks(partition, mesh_np)
     halo = par.get("halo", lambda X, mesh: X)
     if ls.get("backend") == LinearSolver.screened:
-        from zoomy_jax.symsolver.screened import ScreenedMultigrid
+        from zoomy_jax.symsolver.screened import multigrid
         with jax.ensure_compile_time_eval():      # constants
-            smg = ScreenedMultigrid(mesh_np, ls["screened"], topo, mesh_j.lsq_gradQ, partition,
-                                    lambda X: halo(X, None))
+            smg = multigrid(mesh_np, ls["screened"], topo, mesh_j.lsq_gradQ, partition,
+                            lambda X: halo(X, None))
 
     def _amgx_mpi(A, b):
         """Distributed 'amgx': one global AmgX solve across the ranks, each handing over its owned
