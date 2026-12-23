@@ -34,6 +34,9 @@ class LinearSolver(Option):
     hypre = "hypre"
     #: LU of the colour-assembled operator, dense, on the device (small serial systems)
     dense = "dense"
+    #: FGMRES preconditioned by multigrid on the pressure modes' screened-Poisson problems
+    #: (`zoomy_core.symsolver.screened`; 2-D: JAX on any mesh, AMReX on boxes)
+    screened = "screened"
     #: FGMRES with the Schur-complement GAMG preconditioner (foam)
     schur_gamg = "schur-gamg"
 

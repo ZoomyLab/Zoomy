@@ -200,6 +200,7 @@ class CxxChorinBackend(CxxBackend, ChorinSettings):
                   (sp.Float(self.pressure_newton_tol), int(self.pressure_newton_maxit)))
         return ChorinTemplate(nsm, self.press, self.corr, pressure_newton=newton,
                               projection=self.projection,
+                              precond_row=getattr(self, "_precond_row", None),
                               **self._config(nsm, dimension))
 
     def _print(self, nsm, dimension):
