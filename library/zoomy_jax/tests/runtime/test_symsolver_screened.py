@@ -66,7 +66,7 @@ def _run(solver, mesh):
     return names, np.asarray(Q)
 
 
-@pytest.mark.parametrize("mesh", ["triangles"])
+@pytest.mark.parametrize("mesh", ["triangles", "box"])
 def test_screened_equals_dense(mesh):
     names, ref = _run(LinearSolver.dense, mesh)
     _, Q = _run(LinearSolver.screened, mesh)
