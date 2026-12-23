@@ -393,11 +393,12 @@ class SymbolicChorinSolverJax(SymbolicHyperbolicSolverJax, ChorinSettings):
     pressure_linear_solver = OptionParam(
         LinearSolver, default=LinearSolver.auto,
         members=[LinearSolver.auto, LinearSolver.gmres, LinearSolver.amgx, LinearSolver.pyamg,
-                 LinearSolver.hypre, LinearSolver.dense],
+                 LinearSolver.hypre, LinearSolver.dense, LinearSolver.screened],
         doc="amgx (GPU, optional JAX-AMG), pyamg (CPU, optional PyAMG), hypre (CPU, serial or "
             "MPI: BoomerAMG + FlexGMRES, the shared library of build_hypre_cuda.sh cpu-env), "
-            "dense (serial: LU of the assembled matrix on the device) or gmres (matrix-free, "
-            "always available); auto: on a GPU dense up to pressure_dense_max unknowns (serial), "
+            "screened (2-D, any mesh: FGMRES + multigrid on the pressure modes' "
+            "screened-Poisson problems), dense (serial: LU of the assembled matrix on the "
+            "device) or gmres (matrix-free, always available); auto: on a GPU dense up to pressure_dense_max unknowns (serial), "
             "else amgx; on the CPU hypre, else pyamg, when installed, else gmres.")
     pressure_dense_max = param.Integer(
         default=1024, bounds=(0, None),
@@ -457,6 +458,10 @@ class SymbolicChorinSolverJax(SymbolicHyperbolicSolverJax, ChorinSettings):
             nsm._symbolic_name = name
             systems[name] = (nsm, JaxRuntime.from_nsm(nsm, self.functions))
         pred._symbolic_name = "pred"
+        self._screened = None
+        if self.pressure_linear_solver == LinearSolver.screened:
+            from zoomy_core.symsolver.screened import screening
+            self._screened = screening(press)
         self.press, self.corr = systems["press"][0], systems["corr"][0]
         from zoomy_core.mesh import distributed
         n_cells = (distributed.source(mesh).n_cells
@@ -469,7 +474,7 @@ class SymbolicChorinSolverJax(SymbolicHyperbolicSolverJax, ChorinSettings):
             tol=tol, restart=int(ell["c_elliptic_restart"]),
             maxiter=self.pressure_maxit, accept=max(1e-6, 10.0 * tol),
             backend=self._pressure_backend(), dense_max=self._dense_max(),
-            amgx=self.pressure_amgx,
+            amgx=self.pressure_amgx, screened=self._screened,
             coarse=self.pressure_coarse,
             amg_rebuild=self.pressure_amg_rebuild, amg_growth=self.pressure_amg_growth))
 
@@ -514,6 +519,7 @@ class SymbolicChorinSolverJax(SymbolicHyperbolicSolverJax, ChorinSettings):
         template = ChorinTemplate(
             self.nsm, self.press, self.corr, pressure_newton=self._newton(),
             projection=self.projection,
+            precond_row=None if self._screened is None else self._screened.depth,
             **self._config())
         if self.couple:
             check_overlap(template, self.couple["overlap"])

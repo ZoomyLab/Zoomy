@@ -527,6 +527,11 @@ def runtime(nsm, rt, mesh_np, mesh_j, topo, *, ad_mode=AdMode.forward, checkpoin
     # serial: a dense LU for every system (LinearSolver.dense), or up to dense_max unknowns
     dense_max = (None if partition is not None else
                  np.inf if ls.get("backend") == LinearSolver.dense else ls.get("dense_max"))
+    smg = None
+    if ls.get("backend") == LinearSolver.screened:
+        if partition is not None and ad_mode == "reverse":
+            raise NotImplementedError("LinearSolver.screened (JAX): no reverse mode on several "
+                                      "ranks")
     patterns = {}
     # the assembled sparsity: the LSQ stencil and the periodic partners (operator_neighbors)
     lsq_nbrs = (operator_neighbors(topo, mesh_np)
@@ -545,9 +550,9 @@ def runtime(nsm, rt, mesh_np, mesh_j, topo, *, ad_mode=AdMode.forward, checkpoin
             patterns[(n, ncells, n_rows)] = cell_pattern(n, ncells, lsq_nbrs, n_rows)
         rows, cols, colors = patterns[(n, ncells, n_rows)]
         probes = np.arange(int(colors.max()) + 1)[:, None] == colors[None, :]
-        # one evaluation per colour, a few at a time: all at once holds every
-        # probe's intermediates together (33 GiB at 2.95M cells)
-        batch = int(np.clip(4e7 // probes.shape[1], 1, len(probes)))
+        # one evaluation per colour, a few at a time: the probes of a batch hold their
+        # intermediates together (19 probes of 2M unknowns: 24 GiB)
+        batch = int(np.clip(8e6 // probes.shape[1], 1, len(probes)))
         AV = jax.lax.map(op, jnp.asarray(probes, dtype=jnp.float64), batch_size=batch)
         return AV[colors[cols], rows]
 
@@ -605,6 +610,11 @@ def runtime(nsm, rt, mesh_np, mesh_j, topo, *, ad_mode=AdMode.forward, checkpoin
         hypre_comm = partition.comm.Clone() if hyp is not None else None
         par = blocks(partition, mesh_np)
     halo = par.get("halo", lambda X, mesh: X)
+    if ls.get("backend") == LinearSolver.screened:
+        from zoomy_jax.symsolver.screened import ScreenedMultigrid
+        with jax.ensure_compile_time_eval():      # constants
+            smg = ScreenedMultigrid(mesh_np, ls["screened"], topo, mesh_j.lsq_gradQ, partition,
+                                    lambda X: halo(X, None))
 
     def _amgx_mpi(A, b):
         """Distributed 'amgx': one global AmgX solve across the ranks, each handing over its owned
@@ -641,9 +651,10 @@ def runtime(nsm, rt, mesh_np, mesh_j, topo, *, ad_mode=AdMode.forward, checkpoin
                                            block_dim=k)
             patterns[key] = (rows, cols, colors, gcol, meta, cfg)
         rows, cols, colors, gcol, meta, cfg = patterns[key]
-        probes = jnp.asarray(np.arange(int(colors.max()) + 1)[:, None] == colors[None, :],
-                             dtype=b.dtype)
-        AV = jax.vmap(lambda x: to_cell(lin_o(to_row(x))))(probes)
+        probes = np.arange(int(colors.max()) + 1)[:, None] == colors[None, :]
+        batch = int(np.clip(8e6 // probes.shape[1], 1, len(probes)))     # as `assembled`
+        AV = jax.lax.map(lambda x: to_cell(lin_o(to_row(x))),
+                         jnp.asarray(probes, dtype=b.dtype), batch_size=batch)
         vals = AV[colors[cols], rows]
         N = int(partition.n_global)
         A_sp = amgx.with_cache(jsparse.BCOO((vals, jnp.asarray(np.stack([rows, gcol], 1))),
@@ -821,6 +832,46 @@ def runtime(nsm, rt, mesh_np, mesh_j, topo, *, ad_mode=AdMode.forward, checkpoin
                      lambda: None)
         return x.reshape(shape)
 
+    def _screened_solve(A, b, h):
+        """'screened': flexible GMRES over the owned cells, right-preconditioned by the pressure
+        modes' multigrid (`zoomy_jax.symsolver.screened`) at the depth `h`; differentiable via
+        `custom_linear_solve`.
+
+        References:
+            Saad 1993, https://doi.org/10.1137/0914028
+        """
+        shape = b.shape
+        _, lin = jax.linearize(A, jnp.zeros_like(b))
+        mv = lambda x: lin(x.reshape(shape)).reshape(-1)            # noqa: E731
+        if partition is None:
+            total, own = (lambda x: x), (lambda x: x)
+        else:
+            mask = jnp.broadcast_to(own_cell, shape).reshape(-1).astype(b.dtype)
+            total, own = gsum, (lambda x: mask * x)
+        M = smg.factory(mv, h, total)
+        dots = lambda V, w: total(V @ own(w))                       # noqa: E731
+        m = min(int(ls["restart"]), 30)
+        cycles = max(1, int(ls["restart"]) * int(ls["maxiter"]) // m)
+
+        def solver(P):
+            """The FGMRES solve with the preconditioner `P`."""
+            return lambda matvec, rhs: _fgmres(lambda v: own(matvec(v)), own(rhs), dots, P,
+                                               ls["tol"], m, cycles)
+        bf = own(b.reshape(-1))
+        Mt = None
+        if ad_mode == "reverse":
+            t = jax.linear_transpose(M, bf)
+            Mt = solver(lambda v: t(v)[0])
+        x = lax.custom_linear_solve(mv, bf, solve=solver(M), transpose_solve=Mt)
+        if ls["accept"] is not None:
+            xs, bs = lax.stop_gradient(x), lax.stop_gradient(bf)
+            nrm = lambda v: jnp.sqrt(dots(v[None], v)[0])           # noqa: E731
+            nb = nrm(bs)
+            r = nrm(own(mv(xs)) - bs) / jnp.where(nb > 0, nb, 1.0)
+            lax.cond(r > ls["accept"], lambda: jax.debug.callback(_ls_reject, r),
+                     lambda: None)
+        return x.reshape(shape)
+
     def _dense_solve(mv, b, k):
         """`mv(x) = b` by an LU of the matrix of `mv`, assembled by colouring (cell-major, `k`
         unknowns per cell) into a dense array: one factorisation on the device, no host
@@ -842,7 +893,7 @@ def runtime(nsm, rt, mesh_np, mesh_j, topo, *, ad_mode=AdMode.forward, checkpoin
         return lax.custom_linear_solve(
             mv, b, solve=solver(M), transpose_solve=solver(M.T) if ad_mode == "reverse" else None)
 
-    def linsolve(A, b):
+    def linsolve(A, b, hint=None):
         """Solve `A x = b` for the linear map `A` (linearized once at 0) by GMRES, AmgX, hypre,
         AMG-preconditioned GMRES or a dense LU, as configured; differentiable via
         `custom_linear_solve`.
@@ -853,6 +904,8 @@ def runtime(nsm, rt, mesh_np, mesh_j, topo, *, ad_mode=AdMode.forward, checkpoin
             Saad, Schultz 1986, https://doi.org/10.1137/0907058
             Naumov et al. 2015, https://doi.org/10.1137/140980260
         """
+        if smg is not None and hint is not None:
+            return _screened_solve(A, b, hint)
         if hyp is not None:
             return _hypre_solve(A, b)
         if partition is not None:
