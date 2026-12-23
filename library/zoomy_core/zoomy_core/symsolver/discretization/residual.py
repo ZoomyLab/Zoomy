@@ -116,7 +116,7 @@ def explicit_step(nsm, Q, Qaux, p, time, dt, mesh, order, demote=False,
         Q = a * Q0 + (1 - a) * (Q + dt * L)
         if depth is not None and tol is not None:   # round-off below 0 is 0
             Q = clean_round_off(Q, (depth,), tol)
-        Q = halo(Q, mesh)
+        Q = halo(hygiene(nsm, Q, Qaux_stage, p, time + dt, dt, mesh), mesh)
     return Q if dt_rule is None else (Q, dt)
 
 
@@ -231,10 +231,20 @@ def check_derivative_aux(systems, targets, backend):
                    else "Use a backend that computes it."))
 
 
+def hygiene(nsm, Q, Qaux, p, time, dt, mesh):
+    """The model's hygiene `update_variables` (e.g. no momentum in a cell below the wet/dry
+    depth).  It holds for every RK stage, not only for the step: the first-order stage keeps
+    h >= 0 only if `dt` bounds the speeds of its own state, and a thin cell's momentum from the
+    stage before would exceed them by orders of magnitude (ANALYSIS 52b).
+    """
+    if nsm.call.update_variables is None:
+        return Q
+    return cells(nsm.call.update_variables, Q, Qaux, p, time, dt, mesh)
+
+
 def post_step(nsm, Q, Qaux, p, time, dt, mesh):
     """Model hygiene on the new state, then its aux; returns `(Q, Qaux)`."""
-    if nsm.call.update_variables is not None:
-        Q = cells(nsm.call.update_variables, Q, Qaux, p, time, dt, mesh)
+    Q = hygiene(nsm, Q, Qaux, p, time, dt, mesh)
     return Q, full_aux(nsm, Q, Qaux, p, time, dt, mesh)
 
 

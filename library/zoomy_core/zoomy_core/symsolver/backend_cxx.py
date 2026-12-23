@@ -14,7 +14,7 @@ from zoomy_core.solver.constants import TPFA_COS_FLOOR, elliptic_constants
 from zoomy_core.symsolver.core import CxxPrinter
 from zoomy_core.symsolver.discretization import reconstruction as R
 from zoomy_core.symsolver.discretization.residual import (
-    implicit_step, post_step, residual, stage_aux)
+    hygiene, implicit_step, post_step, residual, stage_aux)
 from zoomy_core.symsolver.discretization.time import IMEX_RK, SSP_RK, Imex
 from zoomy_core.symsolver.hooks import refuse_hooks
 from zoomy_core.symsolver.settings import ChorinSettings, HyperbolicSettings
@@ -340,7 +340,8 @@ def _amr_stages(template, clean):
             Qs = Qaux if i == 0 else stage_aux(nsm, Y, Qaux, p, time + c * dt, dt, mesh)
             L = residual(nsm, Y, Qs, p, time + c * dt, dt, mesh, order,
                          demote if bad is None else bad, implicit_terms=not imex)
-            return clean(a * Q + (1 - a) * (Y + dt * L), mesh)
+            Y = clean(a * Q + (1 - a) * (Y + dt * L), mesh)[0]
+            return (hygiene(nsm, Y, Qs, p, time + dt, dt, mesh),)
         return f
 
     args = (Q, Qaux, Y, p, time, dt, mesh)
