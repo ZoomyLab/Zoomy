@@ -61,10 +61,17 @@ def reconstruct(nsm, Q, Qaux, p, time, order, demote, mesh):
         WL, WR = unpack(extrapolate(W, G, phi, mesh), 2)
     if rows is not None:               # b_f = eta_f - h_f
         WL, WR = (put(X, (bed,), take(X, (depth,)) - take(X, (bed,))) for X in (WL, WR))
-    if to_q is None:
+    hygiene = nsm.call.update_variables if order >= 2 and demote is not sp.S.true else None
+    if to_q is None and hygiene is None:
         return WL, WR
     AL, AR = unpack(face_aux(Qaux, mesh), 2)
-    return pointwise(to_q, WL, AL, p), pointwise(to_q, WR, AR, p)
+    if to_q is not None:
+        WL, WR = pointwise(to_q, WL, AL, p), pointwise(to_q, WR, AR, p)
+    if hygiene is not None:
+        # the traces of depth and momentum are limited separately: at a front a face can keep
+        # the cell's momentum over a vanishing depth, and its speed q/h collapses the step
+        WL, WR = pointwise(hygiene, WL, AL, p), pointwise(hygiene, WR, AR, p)
+    return WL, WR
 
 
 def shore_extension(nsm, rows):

@@ -11,7 +11,7 @@ from zoomy_core.model.models import MalpassetSWE
 
 
 def test_star_speed_bounds_star_velocity():
-    m = MalpassetSWE(n=0.033, nu=1.0, eps=1e-2, h_friction_floor=0.5, ev_gate=False)
+    m = MalpassetSWE(n=0.033, nu=1.0, eps=1e-2, h_friction_floor=0.5)
     v, a, p, n = m.variables, m.aux_variables, m.parameters, m.normal
     h, b, u = 2.602, 39.44, 4.32            # wet cell; dry neighbour's bed 42.04
     h_star = h + b - 42.04                  # 1.65e-3 < wet_dry_eps

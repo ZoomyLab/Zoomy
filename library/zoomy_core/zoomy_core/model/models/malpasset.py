@@ -39,13 +39,12 @@ class MalpassetSWE(SWE):
     U_MAX = 30.0
 
     def __init__(self, *, g=9.81, n=0.033, nu=1.0, eps=1e-2,
-                 h_friction_floor=0.5, ev_gate=True, closures=None, **kw):
+                 h_friction_floor=0.5, closures=None, **kw):
         """Build the model.
 
         Args:
             eps: wet/dry depth threshold (declared as `wet_dry_eps`).
             h_friction_floor: depth floor in the Manning `h^(-1/3)`.
-            ev_gate: zero the eigenvalues of dry cells (default on).
             closures: bottom / horizontal closures; default Manning friction + eddy viscosity.
         """
         # ``eps`` stays the public constructor knob (the wet/dry depth
@@ -56,7 +55,6 @@ class MalpassetSWE(SWE):
         # the parameter vector so the SystemModel parameter set stays
         # exactly {g, n, nu, wet_dry_eps}).
         self._h_friction_floor = float(h_friction_floor)
-        self._ev_gate = bool(ev_gate)
         # Dissipation is CLOSED by composable closures (closures.py): bed
         # friction (bottom trace) + horizontal eddy mixing (τ_xx/τ_xy).
         # source() / diffusion_matrix_explicit() are BUILT from these — no
@@ -219,14 +217,15 @@ class MalpassetSWE(SWE):
 
     def eigenvalues(self):
         """Eigenvalues `[0, un, un -/+ c]`, the velocity `q / max(1e-14, h)` of the spectrum
-        (`wave_speed_inverse_depth`, REQ-82), not the KP `hinv` of the physical operators, with
-        an optional wet/dry gate (`ev_gate`).
+        (`wave_speed_inverse_depth`, REQ-82), not the KP `hinv` of the physical operators.
 
         The Riemann solvers evaluate this spectrum at the Audusse states `(h*, q h*/h)`, whose
         velocity is the cell's `q/h`; their positivity needs the face speed to bound it.  The KP
         `hinv(h*)` is far below `1/h*` once `h* < wet_dry_eps`: the speed then misses the
         transport velocity of the mass flux `q*` and a dry neighbour is drained negative
-        (Malpasset, order 1: h_min -8.9e-3 m).
+        (Malpasset, order 1: h_min -8.9e-3 m).  For the same reason no cell is gated: a cell
+        with 0 < h <= wet_dry_eps moves mass, and with a zero speed its faces lose the
+        dissipation that keeps h >= 0.  The step's dry gate is the NSM's `eigenvalues_cfl`.
 
         References:
             Audusse et al. 2004, https://doi.org/10.1137/S1064827503431090
@@ -240,18 +239,7 @@ class MalpassetSWE(SWE):
         w = hv * inv
         un = u * n.n0 + w * n.n1
         c = sqrt(p.g * sp.Max(h, p.wet_dry_eps))
-        raw_ev = [sp.S.Zero, un, un - c, un + c]
-        # Optional wet/dry wave-speed gate.  Without it a thin cell's speed is
-        # its transport speed (finite: update_variables zeroes q where
-        # h <= eps), and the gate can undersize the Rusanov face dissipation at
-        # wet/dry faces (breaking the Xing-Zhang cell-mean-positivity
-        # decomposition), so it defaults OFF here (ev_gate from the
-        # constructor).
-        if not self._ev_gate:
-            return ZArray(raw_ev)
-        cond = sp.Function("conditional")
-        gated = [cond(h > p.wet_dry_eps, e, sp.S.Zero) for e in raw_ev]
-        return ZArray(gated)
+        return ZArray([sp.S.Zero, un, un - c, un + c])
 
     def update_aux_variables(self):
         """Desingularised inverse depth `hinv = sqrt(2) h / sqrt(h^4 + max(h, eps)^4)`: equals
