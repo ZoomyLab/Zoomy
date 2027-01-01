@@ -104,7 +104,7 @@ jobs:
             echo "image JAX $v, equinox $e"
             python -m pip install "jax[cpu]==$v" "equinox==$e"
           else
-            python -m pip install "jax[cpu]" equinox
+            python -m pip install "jax[cpu]<0.12.2" equinox  # the limit of library/zoomy_jax/pyproject.toml
           fi
 
       - name: Backend e2e

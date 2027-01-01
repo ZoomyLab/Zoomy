@@ -52,7 +52,7 @@ testing = [
   "pytest",
 ]
 mesh = [
-  "gmsh",
+  "gmsh<5",                  # meshio cannot read the .msh files gmsh 5 writes
   "python-gmsh",
   "rasterio",
   "meshio",
