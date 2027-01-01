@@ -86,6 +86,37 @@ class _ZoomyVector(sp.Function):
     pass
 
 
+def _ufl_gelfand_bound(j, delta, *a_flat):
+    """`kernel_functions.gelfand_bound` in UFL, the same arithmetic as the numpy userfunction
+    (`fvm.userfunctions.gelfand_bound`): `j` squarings of `A`, each after dividing by its max
+    row sum, then a Collatz-Wielandt step.  UFL cannot test finiteness, so a non-finite entry
+    propagates as NaN instead of becoming `+inf`."""
+    import functools
+
+    import ufl
+
+    n = int(round(len(a_flat) ** 0.5))
+    vmax = lambda vals: functools.reduce(ufl.max_value, vals)  # noqa: E731
+    C = [[a_flat[i * n + k] for k in range(n)] for i in range(n)]
+    scales = []
+    for _ in range(int(j)):
+        s = vmax([sum(abs(c) for c in row) for row in C])
+        s = ufl.conditional(s > 0, s, 1.0)
+        C = [[c / s for c in row] for row in C]
+        scales.append(s)
+        C = [[sum(C[i][k] * C[k][m] for k in range(n)) for m in range(n)] for i in range(n)]
+    M = [[abs(c) for c in row] for row in C]
+    r = [sum(row) for row in M]
+    rmax = vmax(r)
+    x = [ri + delta * rmax for ri in r]
+    y = [sum(M[i][k] * x[k] for k in range(n)) for i in range(n)]
+    t = vmax([ufl.conditional(xi > 0, yi / ufl.conditional(xi > 0, xi, 1.0), 0.0)
+              for xi, yi in zip(x, y)])
+    for s in reversed(scales):
+        t = s * ufl.sqrt(t)
+    return t
+
+
 def _ufl_module():
     """The lambdify module dict mapping SymPy names to UFL; imports ufl."""
     import ufl
@@ -166,6 +197,8 @@ def _ufl_module():
         # Replaces ``sp.Derivative(field, x, ...)`` substituted in by
         # ``_substitute_derivative_atoms`` with ``ufl.grad`` chains.
         "_ZdGrad": _zd_grad_resolver,
+        # --- Opaque kernels (`model.kernel_functions`) ---
+        "gelfand_bound": _ufl_gelfand_bound,
     }
 
 
@@ -184,6 +217,29 @@ class UFLRuntimeModel(NumpyRuntimeModel):
     """UFLRuntimeModel. (class)."""
     printer = None
     use_cse = True
+
+    def boundary_ghost_state(self, bc_idx, time, position, distance, Q, Qaux,
+                             parameters, normal, bdata=None):
+        """The ghost state of branch `bc_idx` as a UFL expression.
+
+        `bc_idx` is a Python int: UFL has no per-facet branch index, so a form selects a
+        branch by integrating over that tag's facets (`ds(tag)`).  The numpy override
+        evaluates every branch as one Piecewise over an index array and casts to float,
+        which UFL arguments cannot pass through; here each branch is lowered on its own
+        through the UFL module.  `bdata=None` means the BC input state, as there.
+        """
+        branches = getattr(self, "_ufl_ghost_branches", None)
+        if branches is None:
+            from zoomy_core.model.basefunction import Function
+            fn, definitions = self._template_model().boundary_ghost_kernel()
+            args = Zstruct(**{k: fn.args[k] for k in fn.args.keys() if k != "idx"})
+            mods = self._template_modules()
+            branches = self._ufl_ghost_branches = [
+                self._lambdify_function(Function(name=f"boundary_ghost_state__branch{i}",
+                                                 args=args, definition=d), mods)
+                for i, d in enumerate(definitions)]
+        return branches[int(bc_idx)](time, position, distance, Q, Qaux, parameters, normal,
+                                     Q if bdata is None else bdata)
 
     # -----------------------------------------------------------------
     # Array -> Matrix conversion so that lambdify can serialise the expr
