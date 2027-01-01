@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq libglu1-mesa libxcursor1 libxinerama1 libxft2 > /dev/null
           python -m pip install -e "library/zoomy_core[full]" -e library/zoomy_jax -e library/zoomy_plotting -e library/zoomy_prepost \
-            gmsh pytest nbclient nbformat ipykernel
+            "gmsh<5" pytest nbclient nbformat ipykernel
 
       - name: Metadata of every notebook
         run: python docs/scripts/generate_tutorial_index.py

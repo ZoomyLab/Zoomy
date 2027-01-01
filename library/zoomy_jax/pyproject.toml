@@ -29,7 +29,7 @@ classifiers = [
 
 dependencies = [
   # JAX ecosystem (CPU build; the GPU build is the optional extra `cuda`)
-  "jax>=0.7.0",
+  "jax>=0.7.0,<0.12.2",      # 0.12.2 removed pallas.triton (fvm/eigvals.py, the GPU eigenvalue kernel)
   "h5py",                    # HDF5 output / mesh input (fvm/solver_jax.py, misc/io.py)
   "equinox>=0.13",           # reverse-mode AD: checkpointed time loop (ad_mode=AdMode.reverse)
   "attrs",                   # fvm/precice_solver.py
@@ -40,7 +40,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Example: pip install "zoomy-jax[cuda]"
-cuda = ["jax[cuda12]>=0.7.0"]
+cuda = ["jax[cuda12]>=0.7.0,<0.12.2"]
 server = ["zoomy-server"]
 # Learned multigrid / GNN preconditioner experiments (zoomy_jax.gnn_blueprint).
 gnn = ["equinox>=0.13", "optax", "jraph"]
